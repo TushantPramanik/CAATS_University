@@ -1,7 +1,8 @@
-"""Small CAATS counselling portal using only Python's standard library."""
+"""Small CAATS counselling portal using Python's standard library (and optional psycopg for PostgreSQL)."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from pathlib import Path
+import base64
 import hashlib
 import hmac
 import json
@@ -13,9 +14,38 @@ import sqlite3
 import time
 import urllib.parse
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+    PG_INTEGRITY_ERROR = psycopg.IntegrityError
+except ImportError:
+    psycopg = None
+    dict_row = None
+    PG_INTEGRITY_ERROR = sqlite3.IntegrityError
+
 ROOT = Path(__file__).parent
 DB_PATH = ROOT / "caats.sqlite3"
-SESSIONS = {}
+_LOCAL_DEV_SECRET = secrets.token_bytes(32)
+_DB_INITIALIZED = False
+
+
+def _load_local_env():
+    """Load key=value pairs from .env if present (local development convenience)."""
+    for env_path in (ROOT / ".env", ROOT.parent / ".env"):
+        if not env_path.is_file():
+            continue
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+_load_local_env()
 
 SKILLS = ["Content Creation", "Video Editing", "Digital Marketing", "Entrepreneurship", "Programming", "Graphic Designing"]
 MASTERS = ["AI and ML", "Technical Leadership", "System Design", "Fundamentals of Cloud Computing"]
@@ -81,38 +111,145 @@ BTECH_GROUPS = {
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[a-zA-Z0-9-]{2,}$")
 
-def connect():
-    db = sqlite3.connect(DB_PATH)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
+class _DB:
+    """Unified database connection wrapper for local SQLite and production PostgreSQL."""
+
+    def __init__(self, conn, is_pg):
+        self.conn = conn
+        self.is_pg = is_pg
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.conn.commit()
+            else:
+                self.conn.rollback()
+        finally:
+            self.conn.close()
+
+    def _sql(self, query):
+        return query.replace("?", "%s") if self.is_pg else query
+
+    def fetchone(self, query, params=()):
+        row = self.conn.execute(self._sql(query), params).fetchone()
+        return dict(row) if row else None
+
+    def fetchall(self, query, params=()):
+        rows = self.conn.execute(self._sql(query), params).fetchall()
+        return [dict(r) for r in rows]
+
+    def execute(self, query, params=()):
+        return self.conn.execute(self._sql(query), params)
+
+    def insert(self, query, params=()):
+        sql = self._sql(query)
+        if self.is_pg:
+            row = self.conn.execute(sql + " RETURNING id", params).fetchone()
+            return row["id"]
+        return self.conn.execute(sql, params).lastrowid
+
+
+def _database_url():
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+def _raw_connect():
+    url = _database_url()
+    if url:
+        if psycopg is None:
+            raise RuntimeError("psycopg is required when DATABASE_URL is configured.")
+        conn = psycopg.connect(url, row_factory=dict_row, prepare_threshold=None)
+        return _DB(conn, True)
+    if os.environ.get("VERCEL"):
+        raise RuntimeError("DATABASE_URL environment variable must be configured for Vercel deployment.")
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    return _DB(conn, False)
+
 
 def init_db():
-    with connect() as db:
-        db.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
-            name TEXT NOT NULL DEFAULT '', profession TEXT NOT NULL DEFAULT '', age_band TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS recommendations (
-            id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            answers TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS enrollments (
-            id INTEGER PRIMARY KEY,
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            recommendation_id INTEGER REFERENCES recommendations(id) ON DELETE SET NULL,
-            course_title TEXT NOT NULL,
-            category TEXT NOT NULL,
-            plan_type TEXT NOT NULL,
-            amount REAL NOT NULL,
-            payment_method TEXT NOT NULL,
-            transaction_id TEXT UNIQUE NOT NULL,
-            status TEXT NOT NULL DEFAULT 'SUCCESS',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        """)
+    global _DB_INITIALIZED
+    with _raw_connect() as db:
+        if db.is_pg:
+            stmts = (
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    profession TEXT NOT NULL DEFAULT '',
+                    age_band TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS recommendations (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    answers TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS enrollments (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    recommendation_id INTEGER REFERENCES recommendations(id) ON DELETE SET NULL,
+                    course_title TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    plan_type TEXT NOT NULL,
+                    amount DOUBLE PRECISION NOT NULL,
+                    payment_method TEXT NOT NULL,
+                    transaction_id TEXT UNIQUE NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'SUCCESS',
+                    created_at TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+                )
+                """,
+            )
+            for stmt in stmts:
+                db.execute(stmt)
+        else:
+            db.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '', profession TEXT NOT NULL DEFAULT '', age_band TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS recommendations (
+                id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                answers TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS enrollments (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                recommendation_id INTEGER REFERENCES recommendations(id) ON DELETE SET NULL,
+                course_title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                plan_type TEXT NOT NULL,
+                amount REAL NOT NULL,
+                payment_method TEXT NOT NULL,
+                transaction_id TEXT UNIQUE NOT NULL,
+                status TEXT NOT NULL DEFAULT 'SUCCESS',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            """)
+    _DB_INITIALIZED = True
+
+
+def connect():
+    if not _DB_INITIALIZED:
+        init_db()
+    return _raw_connect()
+
 
 def json_response(handler, data, status=None):
     if status is None:
@@ -126,23 +263,65 @@ def json_response(handler, data, status=None):
     handler.end_headers()
     handler.wfile.write(body)
 
+
+def _session_secret():
+    secret = os.environ.get("SESSION_SECRET", "").strip()
+    if secret:
+        return secret.encode("utf-8")
+    if os.environ.get("VERCEL"):
+        raise RuntimeError("SESSION_SECRET environment variable must be configured for Vercel deployment.")
+    return _LOCAL_DEV_SECRET
+
+
+def _sign_session(user_id):
+    payload = json.dumps({"uid": int(user_id), "exp": int(time.time()) + 60 * 60 * 24 * 7}, separators=(",", ":")).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_session_secret(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{sig}"
+
+
+def _verify_session(token):
+    if not token or "." not in token:
+        return None
+    payload_b64, sig = token.split(".", 1)
+    expected = hmac.new(_session_secret(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if not isinstance(data, dict) or data.get("exp", 0) < time.time():
+            return None
+        return int(data["uid"])
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def _is_https(handler):
+    return bool(os.environ.get("VERCEL")) or handler.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+
 def user_for(handler):
     cookie = SimpleCookie(handler.headers.get("Cookie", ""))
     morsel = cookie.get("caats_session")
     if not morsel:
         return None
-    session = SESSIONS.get(morsel.value)
-    if not session or session[1] < time.time():
-        SESSIONS.pop(morsel.value, None)
+    uid = _verify_session(morsel.value)
+    if not uid:
         return None
     with connect() as db:
-        row = db.execute("SELECT id,email,name,profession,age_band FROM users WHERE id=?", (session[0],)).fetchone()
-    return dict(row) if row else None
+        return db.fetchone("SELECT id,email,name,profession,age_band FROM users WHERE id=?", (uid,))
+
 
 def set_session(handler, user_id):
-    token = secrets.token_urlsafe(32)
-    SESSIONS[token] = (user_id, time.time() + 60 * 60 * 24 * 7)
-    handler.send_header("Set-Cookie", f"caats_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800")
+    token = _sign_session(user_id)
+    secure_attr = "; Secure" if _is_https(handler) else ""
+    handler.send_header("Set-Cookie", f"caats_session={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800{secure_attr}")
+
+
+def clear_session(handler):
+    secure_attr = "; Secure" if _is_https(handler) else ""
+    handler.send_header("Set-Cookie", f"caats_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_attr}")
 
 def error(message, status=400):
     return {"error": message, "status": status}
@@ -337,46 +516,49 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 
     def body(self):
-        n = int(self.headers.get("Content-Length", "0"))
+        n = int(self.headers.get("Content-Length") or "0")
         if n > 100_000:
             raise ValueError("Request is too large.")
         return json.loads(self.rfile.read(n) or b"{}")
 
     def do_GET(self):
-        path = urllib.parse.urlparse(self.path).path
-        if path == "/":
-            data = (ROOT / "index.html").read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
+        try:
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/":
+                data = (ROOT / "index.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
 
-        if path in ("/style.css", "/app.js"):
-            data = (ROOT / path[1:]).read_bytes()
-            typ = "text/css" if path.endswith(".css") else "text/javascript"
-            self.send_response(200)
-            self.send_header("Content-Type", typ + "; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
+            if path in ("/style.css", "/app.js"):
+                data = (ROOT / path[1:]).read_bytes()
+                typ = "text/css" if path.endswith(".css") else "text/javascript"
+                self.send_response(200)
+                self.send_header("Content-Type", typ + "; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
 
-        if path == "/api/me":
-            user = user_for(self)
-            if not user:
-                return json_response(self, {"user": None, "history": [], "enrollments": []})
-            with connect() as db:
-                rows = db.execute("SELECT id,result,created_at FROM recommendations WHERE user_id=? ORDER BY id DESC", (user["id"],)).fetchall()
-                enrollments = db.execute("SELECT id,recommendation_id,course_title,category,plan_type,amount,payment_method,transaction_id,status,created_at FROM enrollments WHERE user_id=? ORDER BY id DESC", (user["id"],)).fetchall()
-            return json_response(self, {
-                "user": user,
-                "history": [{**dict(r), "result": json.loads(r["result"])} for r in rows],
-                "enrollments": [dict(e) for e in enrollments]
-            })
+            if path == "/api/me":
+                user = user_for(self)
+                if not user:
+                    return json_response(self, {"user": None, "history": [], "enrollments": []})
+                with connect() as db:
+                    rows = db.fetchall("SELECT id,result,created_at FROM recommendations WHERE user_id=? ORDER BY id DESC", (user["id"],))
+                    enrollments = db.fetchall("SELECT id,recommendation_id,course_title,category,plan_type,amount,payment_method,transaction_id,status,created_at FROM enrollments WHERE user_id=? ORDER BY id DESC", (user["id"],))
+                return json_response(self, {
+                    "user": user,
+                    "history": [{**r, "result": json.loads(r["result"])} for r in rows],
+                    "enrollments": enrollments
+                })
 
-        return json_response(self, error("Not found", 404), 404)
+            return json_response(self, error("Not found", 404), 404)
+        except Exception:
+            return json_response(self, error("Something went wrong. Please try again.", 500), 500)
 
     def do_POST(self):
         try:
@@ -404,12 +586,11 @@ class Handler(BaseHTTPRequestHandler):
                         salt = secrets.token_bytes(16)
                         hashed = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 240_000)
                         try:
-                            cur = db.execute("INSERT INTO users(email,password_hash,name) VALUES(?,?,?)", (email, salt.hex() + ":" + hashed.hex(), name))
-                            uid = cur.lastrowid
-                        except sqlite3.IntegrityError:
+                            uid = db.insert("INSERT INTO users(email,password_hash,name) VALUES(?,?,?)", (email, salt.hex() + ":" + hashed.hex(), name))
+                        except (sqlite3.IntegrityError, PG_INTEGRITY_ERROR):
                             return json_response(self, error("An account with this email already exists."))
                     else:
-                        row = db.execute("SELECT id,password_hash FROM users WHERE email=?", (email,)).fetchone()
+                        row = db.fetchone("SELECT id,password_hash FROM users WHERE email=?", (email,))
                         if not row:
                             return json_response(self, error("Email or password is incorrect.", 401), 401)
                         salt_hex, digest = row["password_hash"].split(":", 1)
@@ -427,13 +608,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/logout":
-                cookie = SimpleCookie(self.headers.get("Cookie", ""))
-                m = cookie.get("caats_session")
-                if m:
-                    SESSIONS.pop(m.value, None)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Set-Cookie", "caats_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+                self.send_header("Cache-Control", "no-store")
+                clear_session(self)
                 self.end_headers()
                 self.wfile.write(b'{"ok":true}')
                 return
@@ -459,8 +637,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = recommendation(answers)
                 with connect() as db:
                     db.execute("UPDATE users SET profession=?,age_band=? WHERE id=?", (answers.get("profession", ""), answers.get("age_band", ""), user["id"]))
-                    cur = db.execute("INSERT INTO recommendations(user_id,answers,result) VALUES(?,?,?)", (user["id"], json.dumps(answers), json.dumps(result)))
-                return json_response(self, {"id": cur.lastrowid, "result": result})
+                    rec_id = db.insert("INSERT INTO recommendations(user_id,answers,result) VALUES(?,?,?)", (user["id"], json.dumps(answers), json.dumps(result)))
+                return json_response(self, {"id": rec_id, "result": result})
 
             if path == "/api/pay":
                 user = user_for(self)
@@ -484,11 +662,10 @@ class Handler(BaseHTTPRequestHandler):
 
                 txn_id = f"CAATS-TXN-{int(time.time())}-{secrets.token_hex(3).upper()}"
                 with connect() as db:
-                    cur = db.execute("""
+                    enrollment_id = db.insert("""
                         INSERT INTO enrollments(user_id, recommendation_id, course_title, category, plan_type, amount, payment_method, transaction_id, status)
                         VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'SUCCESS')
                     """, (user["id"], rec_id, course_title, category, plan_type, float(amount), payment_method, txn_id))
-                    enrollment_id = cur.lastrowid
 
                 receipt = {
                     "id": enrollment_id,
