@@ -1,8 +1,10 @@
 # CAATS University Counselling & Admissions Portal
 
-A beginner-friendly, full-stack academic counselling and admissions web portal for CAATS University, evolved from the original Python console project. It combines an authentic university-inspired aesthetic with strict rule-based counselling, robust input validation, and an interactive course enrollment payment gateway.
+A full-stack academic counselling and admissions web portal for CAATS University, evolved from the original Python console project. It combines an authentic university-inspired aesthetic with strict rule-based counselling, robust input validation, and an interactive course enrollment payment gateway.
 
-Built entirely using Python's standard library (`http.server`, `sqlite3`, `hashlib`, `json`), vanilla HTML5/CSS3, and modern JavaScript with **zero external packages or runtime dependencies**.
+**Live Portal:** **[https://caatsuniversity-web-app.vercel.app](https://caatsuniversity-web-app.vercel.app)**
+
+Built with a vanilla HTML5/CSS3/JavaScript frontend and a Python HTTP backend (`http.server` / Vercel Python Serverless Functions), backed by **PostgreSQL** (`psycopg`) in production and **stateless HMAC-SHA256 signed cookies**.
 
 ---
 
@@ -39,55 +41,37 @@ Built entirely using Python's standard library (`http.server`, `sqlite3`, `hashl
 
 ### 🔒 Security & Student Workspace
 - **Password Protection**: Salted PBKDF2-HMAC-SHA256 password hashing (240,000 iterations).
-- **Session Management**: Secure HTTP-only cookies with SQL injection defense via parameterized queries.
-- **Persistent Student Hub**: SQLite-backed user space preserving counselling histories, enrolled batches, and digital bursar receipts.
+- **Stateless Session Management**: HMAC-SHA256 signed `HttpOnly`, `SameSite=Lax`, `Secure` cookies (`SESSION_SECRET`) compatible with serverless scaling, paired with parameterized SQL queries.
+- **Persistent Student Hub**: PostgreSQL-backed production workspace preserving counselling histories, enrolled batches, and digital bursar receipts across sessions.
 
 ---
 
-## Quick Start
+## Using the Live Portal
 
-### Prerequisites
-- Python 3.10 or newer (no `pip install` required).
-
-### Running Locally
-
-1. Open a terminal in the `web-app` folder:
-
-   ```powershell
-   cd web-app
-   ```
-
-2. Start the local server:
-
-   ```powershell
-   python app.py
-   ```
-
-3. Open your browser at **[http://127.0.0.1:8000](http://127.0.0.1:8000)**.
-4. Click **Create account** (or **Sign in**), then choose **Start counselling** to begin.
-
-> **Port Configuration**: To run on a different port, set the `PORT` environment variable before starting:
-> ```powershell
-> $env:PORT="8080"; python app.py
-> ```
-
-To stop the server, press `Ctrl + C` in your terminal.
+1. Open **[https://caatsuniversity-web-app.vercel.app](https://caatsuniversity-web-app.vercel.app)**.
+2. Click **Create account** (or **Sign in**) to access your student workspace.
+3. Choose **Start counselling** to run through your academic eligibility flow, review your recommendation, and explore the interactive course enrollment & fee receipt gateway.
 
 ---
 
 ## Project Structure
 
 ```text
-├── assets/                          # Portal screenshots and reference assets
-│   ├── Screenshot 2026-11-19 234253.png
+├── assets/                          # Portal screenshot assets
 │   └── Screenshot 2026-11-20 000811.png
-├── web-app/                         # Web application directory
-│   ├── app.py                       # Python HTTP server, REST API, & recommendation engine
+├── web-app/                         # Deployed Vercel web application (Root Directory)
+│   ├── api/
+│   │   └── index.py                 # Vercel Python serverless handler entrypoint
+│   ├── app.py                       # REST API, recommendation engine, & DB/session layer
 │   ├── app.js                       # Vanilla JavaScript state management & payment modal
 │   ├── index.html                   # Semantic HTML5 accessible frontend
 │   ├── style.css                    # Collegiate Oxford Navy & Gold responsive design system
-│   ├── caats.sqlite3                # Local SQLite database (users, recommendations, enrollments)
+│   ├── requirements.txt             # Python dependencies (psycopg[binary])
+│   ├── vercel.json                  # Vercel API & static security rewrites
+│   ├── .vercelignore                # Files excluded from Vercel deployments
 │   └── SOURCE_RULES.md              # Detailed mapping of console source rules & boundaries
+├── .env.example                     # Example environment variables (DATABASE_URL, SESSION_SECRET)
+├── .gitignore                       # Git ignore rules for secrets, caches, and local DBs
 ├── A_main.py                        # Original console authentication & flow coordinator
 ├── B_user_details.py                # Original console profession and age routing
 ├── C_school_dep.py                  # Original console school department
@@ -107,14 +91,13 @@ To stop the server, press `Ctrl + C` in your terminal.
 
 The portal adopts an academic collegiate identity:
 - **Palette**: Deep Oxford Navy (`#0d233a`), Scholastic Slate Blue (`#184e77` / `#1e6091`), crisp background (`#fbfcfd`), and Warm Gold accents (`#c59247`).
-- **Typography**: Modern serif headers paired with legible system sans-serif typography.
+- **Typography**: Modern serif headers (`Playfair Display`) paired with legible sans-serif typography (`DM Sans`).
 - **Accessibility**: Meets WCAG AA contrast standards, keyboard navigable forms, and full support for `prefers-reduced-motion`.
 
 ---
 
-## Notes for Sharing and Deployment
+## Deployment Architecture
 
-This project is built for local learning, academic demonstration, and portfolio showcases:
-- Sessions are stored in memory; local bindings attach to `127.0.0.1`.
-- A production deployment should utilize HTTPS, persistent Redis or database-backed session stores, environment secrets, and a WSGI/ASGI application server behind Nginx or Caddy.
-- The original console Python files remain completely untouched in the repository root.
+- **Hosting**: Deployed on **Vercel** at **[https://caatsuniversity-web-app.vercel.app](https://caatsuniversity-web-app.vercel.app)** with `web-app` configured as the Root Directory.
+- **API & Database**: Serverless Python API endpoints (`/api/*`) connect to a managed **PostgreSQL** database via `DATABASE_URL`, with stateless signed cookies secured by `SESSION_SECRET`.
+- **Console Archive**: The original console Python files (`A_main.py` – `L_bat_prch.py`) remain untouched in the repository root.
